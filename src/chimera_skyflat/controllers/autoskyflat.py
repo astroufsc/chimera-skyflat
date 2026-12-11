@@ -13,7 +13,7 @@ from astropy.io import fits
 from chimera.controllers.imageserver.imagerequest import ImageRequest
 from chimera.core.chimeraobject import ChimeraObject
 from chimera.core.event import event
-from chimera.core.exceptions import ChimeraException, ProgramExecutionAborted
+from chimera.core.exceptions import ChimeraException
 from chimera.interfaces.camera import Shutter
 from chimera.interfaces.telescope import TelescopePierSide
 from chimera.util.coord import CoordUtil
@@ -138,8 +138,9 @@ class AutoSkyFlat(ChimeraObject, IAutoSkyFlat):
         self.log.debug("End frame")
 
         if self._abort.is_set():
+            # return, not raise: the scheduler marks a raise ERROR, a return ABORTED
             self.log.warning("Aborting exposure!")
-            raise ProgramExecutionAborted()
+            return None, None
 
         if not frames:
             raise ChimeraException("Could not take an image")
@@ -405,6 +406,8 @@ class AutoSkyFlat(ChimeraObject, IAutoSkyFlat):
             )
             self._move_scope(tracking=self["tracking"])
             filename, image = self._take_image(exptime, filter_id, request=request)
+            if filename is None:
+                break  # aborted during the exposure
             try:
                 sky_level = self.get_sky_level(filename, image)
             finally:

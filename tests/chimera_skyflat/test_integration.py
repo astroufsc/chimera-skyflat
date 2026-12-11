@@ -13,7 +13,10 @@ import time
 
 import pytest
 from chimera.controllers.imageserver.imageserver import ImageServer
+from chimera.controllers.scheduler.handlers import AutoFlatHandler
+from chimera.controllers.scheduler.model import AutoFlat
 from chimera.core.bus import Bus
+from chimera.core.exceptions import ProgramExecutionException
 from chimera.core.manager import Manager
 from chimera.core.site import Site
 from chimera.instruments.fakecamera import FakeCamera
@@ -47,8 +50,12 @@ def manager():
 
 
 @pytest.fixture
-def skyflat(manager, tmp_path):
-    coefficients = tmp_path / "coefficients.json"
+def coefficients(tmp_path):
+    return tmp_path / "coefficients.json"
+
+
+@pytest.fixture
+def skyflat(manager, tmp_path, coefficients):
     coefficients.write_text(json.dumps(FLOOD_LIT_SKY))
 
     manager.add_class(
@@ -120,3 +127,38 @@ def test_abort_stops_a_running_set(skyflat):
     skyflat.abort()
 
     assert done.wait(30), "the set did not stop after abort()"
+
+
+def test_abort_mid_exposure_returns_to_the_scheduler(
+    manager, skyflat, coefficients, monkeypatch
+):
+    # a flat 1000 counts/s sky: every frame is 3 s, so the abort lands in expose()
+    coefficients.write_text(json.dumps({"R": [0.0, 0.0, 1000.0]}))
+    skyflat["ideal_counts"] = 3000
+    monkeypatch.setattr(AutoFlatHandler, "autoflat", skyflat, raising=False)
+    action = AutoFlat(filter="R", frames=50)
+    errors = []
+
+    def run():
+        try:
+            AutoFlatHandler.process(action)
+        except ProgramExecutionException as e:
+            errors.append(e)
+
+    worker = threading.Thread(target=run, daemon=True)
+    worker.start()
+    # past the slews: abort only once a frame is being exposed
+    camera = manager.get_proxy("/FakeCamera/fake")
+    deadline = time.monotonic() + 30
+    while not camera.is_exposing():
+        assert time.monotonic() < deadline, "no exposure started"
+        time.sleep(0.05)
+    time.sleep(0.5)
+    t0 = time.monotonic()
+    AutoFlatHandler.abort(action)
+    worker.join(timeout=15)
+
+    assert not worker.is_alive(), "the run did not stop after abort()"
+    assert time.monotonic() - t0 < 5
+    # the executor marks a raise ERROR and a return ABORTED
+    assert errors == []
