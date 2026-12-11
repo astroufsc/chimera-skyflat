@@ -71,8 +71,7 @@ class ChimeraAutoSkyFlat(ChimeraCLI):
             "Pointing scope to the zenith and waiting for the Sun to reach "
             "skyflats altitude range"
         )
-        # both limits are optional: only compare them when both were given,
-        # comparing None with a float is a TypeError
+        # both are optional, and None < float raises
         if (
             options.sun_alt_low is not None
             and options.sun_alt_hi is not None
@@ -99,8 +98,7 @@ class ChimeraAutoSkyFlat(ChimeraCLI):
                 self.skyflat.get_flats(filter_id.strip(), n_flats=num, request=request)
             self.out("Finished.")
         finally:
-            # always unsubscribe: a leaked subscription keeps the dead CLI
-            # on the controller's event list
+            # a leaked subscription keeps the dead CLI on the event list
             self.skyflat.expose_complete -= expose_complete
 
     def __abort__(self):

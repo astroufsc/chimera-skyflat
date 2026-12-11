@@ -23,22 +23,18 @@ from chimera_skyflat.interfaces.autoskyflat import IAutoSkyFlat
 
 __author__ = "kanaan"
 
-# Sun altitude is sampled twice this far apart and extrapolated linearly:
-# sampling every integration step would cost a bus round-trip per 0.2 s of
-# modelled exposure, for ~1% in predicted counts.
+# seconds between the two sun samples the rate comes from; sampling every
+# integration step would cost a bus call per 0.2 s for ~1% in counts
 SUN_TRACK_BASELINE = 60.0
 
-# Bounds for the multiplicative sky-model correction. A night that needs
-# more than this is not a correction, it is the wrong coefficients file.
+# sky-model gain limits; needing more means the coefficients file is wrong
 MODEL_GAIN_MIN = 0.02
 MODEL_GAIN_MAX = 50.0
 
-# Largest single-frame correction accepted before damping, so one cloud, one
-# satellite trail or one bad readout cannot throw the whole set.
+# per-frame correction cap, so one cloud or bad readout cannot throw the set
 MAX_FRAME_RATIO = 4.0
 
-# How close to ideal_counts a frame has to land for the model to count as
-# calibrated - from there on corrections are damped.
+# within this fraction of ideal_counts the model counts as calibrated
 CONVERGED_BAND = 0.25
 
 
@@ -59,11 +55,10 @@ class AutoSkyFlat(ChimeraObject, IAutoSkyFlat):
         ChimeraObject.__init__(self)
         self._abort = threading.Event()
         self._abort.clear()
-        # one run at a time: the same camera cannot serve two flat sets, and
-        # the scheduler has been seen forking duplicate programs
+        # one set at a time: the scheduler can fork duplicate programs
         self._run_lock = threading.Lock()
         self.scale = self.slope = self.bias = None
-        # the coefficients file, read once per run (see _get_flats)
+        # coefficients file, cached for one run
         self._coefficients = None
 
     #
@@ -87,16 +82,10 @@ class AutoSkyFlat(ChimeraObject, IAutoSkyFlat):
     #
 
     def _sun_track(self):
-        """(altitude now [deg], rate [deg/s], dusk) from the site.
+        """(altitude [deg], rate [deg/s], dusk) from the site.
 
-        Sun readings come exclusively from the float accessors
-        (``sun_altitude()``/``sun_azimuth()``/``is_dusk()``,
-        astroufsc/chimera#275): ``sunpos()`` answers with a ``Position``,
-        which the bus cannot encode, so it must never cross a proxy.
-
-        The exposure-time calculator needs the rate anyway - it integrates
-        the sky forward over the frame - so the two altitudes come first
-        and dusk comes with them, one answer for the whole iteration.
+        Float accessors only: ``sunpos()`` returns a ``Position``, which the
+        bus cannot encode.
         """
         site = self._get_site()
         now = site.ut()
@@ -105,8 +94,7 @@ class AutoSkyFlat(ChimeraObject, IAutoSkyFlat):
             site.sun_altitude(now + dt.timedelta(seconds=SUN_TRACK_BASELINE))
         )
         rate = (alt_later - alt_now) / SUN_TRACK_BASELINE
-        # is_dusk() tracks the sun, not the wall clock, so it stays right
-        # on a night simulated under time_speedup.
+        # follows the sun, not the wall clock, so it holds under time_speedup
         return alt_now, rate, bool(site.is_dusk())
 
     #
@@ -114,12 +102,10 @@ class AutoSkyFlat(ChimeraObject, IAutoSkyFlat):
     #
 
     def _set_filter(self, filter_id):
-        """Move the wheel only when it is not already on ``filter_id``.
+        """Move the wheel unless it is already on ``filter_id``.
 
-        The controller has to drive the wheel itself: ImageRequest has no
-        filter key (it rejects unknown ones), so the camera cannot do it.
-        set_filter also applies the configured focus offset, so a redundant
-        call costs a focuser move as well as a wheel move.
+        ImageRequest has no filter key, so the controller drives the wheel.
+        A redundant set_filter also costs a focus-offset move.
         """
         if self["filterwheel"] is None:
             return
@@ -136,8 +122,7 @@ class AutoSkyFlat(ChimeraObject, IAutoSkyFlat):
         self._set_filter(filter_id)
 
         imrequest = ImageRequest(
-            # plain float: msgspec cannot encode a numpy scalar, and this
-            # request is copied into every metadata call the frame makes
+            # plain float: msgspec cannot encode a numpy scalar
             exptime=float(exptime),
             frames=1,
             shutter=Shutter.OPEN,
@@ -164,8 +149,7 @@ class AutoSkyFlat(ChimeraObject, IAutoSkyFlat):
             raise ChimeraException(f"Could not open the image at {frames[0]}")
 
         if not os.path.exists(image.filename):
-            # the image lives on a remote image server: fetch it, we need
-            # the pixels to measure the sky level
+            # remote image server: fetch the pixels to measure the sky
             t0 = time.time()
             self.log.debug(f"Downloading image from server to {image.filename}")
             if not ImageUtil.download(image):
@@ -177,14 +161,9 @@ class AutoSkyFlat(ChimeraObject, IAutoSkyFlat):
         return image.filename, image
 
     def _move_scope(self, tracking=False):
-        """Point the scope at the anti-solar flat field position.
-
-        A failed slew is fatal: flats taken from wherever the telescope
-        happened to be are not flats.
-        """
+        """Point at the anti-solar flat position. A failed slew is fatal."""
         tel = self._get_tel()
-        # the anti-solar point: where the twilight sky gradient is smallest
-        # (arXiv:1407.8283). Recomputed per frame - it moves with the sun.
+        # smallest twilight gradient (arXiv:1407.8283); moves with the sun
         flat_alt = float(self["flat_alt"])
         flat_az = (float(self._get_site().sun_azimuth()) + 180.0) % 360.0
 
@@ -219,19 +198,16 @@ class AutoSkyFlat(ChimeraObject, IAutoSkyFlat):
             self._stop_tracking()
 
     def _at_flat_position(self, tel, flat_alt, flat_az):
-        """True when the scope is already within flat_position_max.
+        """True when within flat_position_max of the target.
 
-        The target itself moves - the sun's azimuth runs a few tenths of a
-        degree per minute at sunset - so this also decides how often the set
-        re-points at the null.
+        The target follows the sun, so this also sets how often the set
+        re-points.
         """
         if not self["flat_position_max"]:
             return False
         try:
             alt, az = tel.get_position_alt_az()
-            # gcdist, not Position.angsep: angsep reads the pair as
-            # (ra, dec), so it comes out wrong for an alt/az Position -
-            # 180 deg for two points 2 deg apart at the zenith
+            # gcdist: Position.angsep reads the pair as (ra, dec)
             separation = np.degrees(
                 CoordUtil.gcdist(
                     (np.radians(float(az)), np.radians(float(alt))),
@@ -257,8 +233,7 @@ class AutoSkyFlat(ChimeraObject, IAutoSkyFlat):
             tel.start_tracking()
             if not wait:
                 return
-            # bounded and cancellable: the old unbounded busy-wait hammered
-            # the bus and could never be aborted
+            # bounded and abortable
             deadline = time.time() + timeout
             while time.time() < deadline:
                 if tel.is_tracking():
@@ -274,12 +249,7 @@ class AutoSkyFlat(ChimeraObject, IAutoSkyFlat):
     #
 
     def _read_coefficients(self):
-        """The coefficients file, read once per run.
-
-        It is a fit over past nights, it does not change under us, and a
-        run re-reads it from scratch (_get_flats drops the cache) so a
-        refit lands on the next set without a restart.
-        """
+        """The coefficients file, cached for one run; a refit applies next run."""
         if self._coefficients is None:
             self._coefficients = self.read_coefficients_file(self["coefficients_file"])
         return self._coefficients
@@ -299,22 +269,10 @@ class AutoSkyFlat(ChimeraObject, IAutoSkyFlat):
         return self.scale, self.slope, self.bias
 
     def _sky_rate(self, sun_alt_degrees, model_gain=1.0):
-        """Modelled sky count rate (counts/s) at a sun altitude in DEGREES.
+        """Modelled sky rate (counts/s) at a sun altitude in degrees.
 
-        The fit lives in radians (a slope of ~58 only makes sense there),
-        while every altitude in this file - the config limits included - is
-        in degrees. The conversion used to run the wrong way, which
-        underflowed exp() and ran every flat to exptime_max (2026-07-21).
-
-        ``model_gain`` scales the WHOLE rate, bias included. It scaled only
-        the sky term until 2026-07-27, when a coefficients file carrying a
-        bias of 100 counts/s (never fitted - the fitter's `+ c` term is
-        commented out, so the initial guess is what lands in the JSON) left
-        the correction with no authority: four frames into an HBETA set the
-        bias was 98% of the predicted rate, the exposure was pinned at
-        ideal_counts/bias = 250 s, and the gain walking 1.0 -> 0.155 moved
-        the prediction by 2%. A zero point is a property of the whole
-        model, not of one of its terms.
+        The fit is in radians. ``model_gain`` scales the whole rate, bias
+        included: the zero point belongs to the model, not to one term.
         """
         return (
             self.exp_arg(np.radians(sun_alt_degrees), self.scale, self.slope, self.bias)
@@ -358,8 +316,7 @@ class AutoSkyFlat(ChimeraObject, IAutoSkyFlat):
             f"scale = {self.scale}, slope = {self.slope}, bias = {self.bias}"
         )
 
-        # move the wheel first: it is the slowest thing between here and the
-        # first frame, and the sky is not waiting
+        # wheel first: it is the slowest move before the first frame
         self._set_filter(filter_id)
         self._move_scope(tracking=False)
 
@@ -393,9 +350,7 @@ class AutoSkyFlat(ChimeraObject, IAutoSkyFlat):
             computed = self.compute_sky_flat_time(model_gain)
 
             if computed is False:
-                # exptime_max reached: walk UP the sensitivity ladder
-                # (V -> R -> CLEAR) rather than end the sequence. Always
-                # need_brighter - only a more sensitive filter cures this.
+                # too dim within exptime_max: step to a more sensitive filter
                 next_filter = self._next_filter(filter_id, tried_filters, True, sun_alt)
                 if next_filter is None:
                     break
@@ -419,8 +374,7 @@ class AutoSkyFlat(ChimeraObject, IAutoSkyFlat):
                     if self._abort.wait(5):
                         break
                     continue
-                # at dawn it only gets brighter: step DOWN in sensitivity
-                # (CLEAR -> R -> V) instead of ending the sequence.
+                # dawn only brightens: step to a less sensitive filter
                 next_filter = self._next_filter(
                     filter_id, tried_filters, False, sun_alt
                 )
@@ -459,8 +413,8 @@ class AutoSkyFlat(ChimeraObject, IAutoSkyFlat):
             last_exptime = exptime
 
             if self["max_counts"] and sky_level > self["max_counts"]:
-                # a saturated frame is not a flat: do not publish it, do not
-                # count it, just let the correction below shorten the next one
+                # saturated: not published or counted, but it still corrects
+                # the model
                 self.log.warning(
                     f"Sky flat measured {sky_level:.0f} counts, above "
                     f"max_counts = {self['max_counts']}: discarding the frame."
@@ -481,18 +435,13 @@ class AutoSkyFlat(ChimeraObject, IAutoSkyFlat):
         return i_flat
 
     def _wait_for_sun_window(self):
-        """Hold at the flat position until the sun is inside the strip.
-
-        Returns False when the window is gone for this twilight (or the run
-        was aborted), True when it is time to shoot.
-        """
+        """Wait for the sun to enter the strip; False if it is over or aborted."""
         while True:
             sun_alt, _, dusk = self._sun_track()
             if self["sun_alt_low"] < sun_alt < self["sun_alt_hi"]:
                 return True
 
-            # the window is over, not yet to come: at dusk once the sun is
-            # below the strip, at dawn once it is above it
+            # the window is over: below the strip at dusk, above it at dawn
             if dusk and sun_alt < self["sun_alt_low"]:
                 self.log.info(
                     f"Finishing flats. Sun altitude {sun_alt:.2f} is below "
@@ -519,12 +468,10 @@ class AutoSkyFlat(ChimeraObject, IAutoSkyFlat):
                 return False
 
     def _clamp_exptime(self, exptime, expected_counts, last_exptime):
-        """Bound the frame-to-frame exposure change.
+        """Limit the exposure change between frames to max_exptime_step.
 
-        Even a well behaved correction should not jump: one bad measurement
-        (a cloud, a passing satellite) would otherwise put the next frame
-        near full well. The expected counts follow the clamp, so the
-        feedback below stays consistent with the frame actually taken.
+        One bad measurement would otherwise put the next frame near full
+        well. The expected counts are scaled with the clamp.
         """
         step = float(self["max_exptime_step"] or 0)
         if not last_exptime or step <= 1:
@@ -541,23 +488,12 @@ class AutoSkyFlat(ChimeraObject, IAutoSkyFlat):
         return clamped, expected_counts * clamped / exptime
 
     def _correct_model(self, model_gain, sky_level, expected_counts, calibrated=True):
-        """Fold one measurement into the sky model, gently.
+        """Fold one measurement into the multiplicative model gain.
 
-        The old correction was an ADDITIVE count-rate offset applied with
-        unit gain. Against a sky dimming by a factor of a few per frame it
-        overcorrected every time and rang: 15.7k -> 26.3k -> 40.8k -> 15.5k
-        -> 37.6k -> 52.1k counts around a 25k target on 2026-07-22, with
-        frame 6 at ~80% of full well.
-
-        The sky's shape in sun altitude is what the coefficients file
-        fitted; what varies night to night is its normalisation. So correct
-        that instead - multiplicatively - and damp it, which turns the
-        oscillation into a geometric convergence.
-
-        Damping is for noise, not for acquisition: while the model has not
-        yet put a frame near the target its error IS the normalisation
-        error, so take it whole. Damping switches on with the first frame
-        that lands inside CONVERGED_BAND, and stays on.
+        The coefficients fix the sky's shape in sun altitude; what changes
+        night to night is its normalisation, so the correction scales the
+        gain. It is taken whole until a frame lands within CONVERGED_BAND,
+        then damped by correction_damping.
 
         :return: ``(model_gain, calibrated)``
         """
@@ -596,16 +532,12 @@ class AutoSkyFlat(ChimeraObject, IAutoSkyFlat):
             exposure_time = 0.0
 
             while exposure_time <= exptime_max:
-                # integrate the rate forward: the sun moves during the
-                # exposure. float() because np.exp() yields a numpy scalar,
-                # which msgspec cannot encode onto the bus.
+                # the sun moves during the exposure; float() for msgspec
                 rate = float(
                     self._sky_rate(sun_alt + sun_rate * exposure_time, model_gain)
                 )
                 if counts + rate * increment >= ideal_counts:
-                    # finish on a partial step: rounding the exposure down to
-                    # a whole increment costs up to exptime_increment of sky,
-                    # which is the whole frame when the sky is bright
+                    # partial last step: whole increments are coarse on bright sky
                     exposure_time += (ideal_counts - counts) / rate
                     self.log.debug(
                         f"Exposure time {exposure_time:.2f} s reaches "
@@ -625,9 +557,8 @@ class AutoSkyFlat(ChimeraObject, IAutoSkyFlat):
                     f"of {exptime_max}. Finishing this filter..."
                 )
                 return False
-            # Dawn: the sky brightens, so this wait always ends. Bound it by
-            # the window, not an iteration count that could expire before the
-            # first usable frame; max_wait_iter backstops a stalled clock.
+            # dawn: wait until the exposure fits or the window closes;
+            # max_wait_iter backstops a stalled clock
             if sun_alt >= float(self["sun_alt_hi"]):
                 self.log.warning(
                     f"Sun altitude {sun_alt:.2f} reached the top of the flat "
@@ -655,8 +586,7 @@ class AutoSkyFlat(ChimeraObject, IAutoSkyFlat):
         Returns average counts from image
         """
         frame = fits.getdata(filename)
-        # plain float: numpy.float64 is not msgspec-serializable, so leaking
-        # it into the expose_complete event silently drops the publication
+        # plain float: a numpy scalar silently drops the expose_complete event
         return float(np.mean(frame))
 
     def abort(self):
@@ -681,20 +611,13 @@ class AutoSkyFlat(ChimeraObject, IAutoSkyFlat):
     def _next_filter(self, filter_id, tried, need_brighter, sun_alt):
         """The next filter to try when this one cannot reach ideal_counts.
 
-        Ranked by the rate each filter's model predicts AT THIS sun
-        altitude, not by the scale term: scale is the rate at altitude 0 and
-        the filters cross as twilight fades. In the LNA40 set B outruns R at
-        sunset and is six times fainter than it two degrees later, so a
-        scale ranking sends the walk to a filter that needs a LONGER
-        exposure, not a shorter one.
+        Ranked by each filter's modelled rate at this sun altitude, not by
+        scale (the rate at altitude 0): the filters cross as twilight fades.
 
-        ``need_brighter`` is the DIRECTION, and it follows the reason for
-        switching, not which twilight this is: an exposure over exptime_max
-        needs a more sensitive filter (True) at dusk and at dawn alike, and
-        one under exptime_min needs a less sensitive one (False) at both.
-        Keying it on dusk instead is what made the dawn walk answer "R needs
-        more than 60 s" with V (opd-40 2026-07-29). Returns None once
-        nothing is left in that direction.
+        ``need_brighter`` follows the reason for switching, not the twilight:
+        over exptime_max needs a more sensitive filter (True), under
+        exptime_min a less sensitive one (False). None when nothing is left
+        in that direction.
         """
         if not self["filter_fallback"]:
             return None

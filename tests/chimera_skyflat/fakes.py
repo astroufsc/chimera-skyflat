@@ -3,10 +3,9 @@
 
 """Deterministic stand-ins for the site and the instruments.
 
-The sky here is the same exponential the controller models, evaluated on a
-clock the camera advances as it exposes, so a whole twilight can be replayed
-in a test: the sun sets, the sky dims during each frame, and the measured
-counts come out of an actual FITS file.
+The sky is the controller's own exponential on a clock the camera advances
+while exposing, so a whole twilight replays in a test, ending in real FITS
+frames.
 """
 
 import datetime as dt
@@ -39,9 +38,7 @@ class FakeClock:
 class ClockEvent(threading.Event):
     """The controller's abort flag, wired to the fake clock.
 
-    Every wait in the controller is `self._abort.wait(seconds)`; here that
-    moves the modelled sky forward by those seconds instead of the wall
-    clock, so a run waiting for the sky to dim makes progress in a test.
+    ``wait(seconds)`` advances the modelled sky instead of sleeping.
     """
 
     def __init__(self, clock):
@@ -72,10 +69,7 @@ class FakeSite:
         date = date or self.clock.now
         return self.alt0 + self.rate * (date - self._t0).total_seconds()
 
-    # -- astroufsc/chimera#275/#282 float accessors ---------------------
-    # No sunpos() here on purpose: it returns a Position, which the bus
-    # cannot encode, so the controller must never call it. A fake without
-    # it makes any such call an AttributeError in the tests.
+    # float accessors only: no sunpos(), so a call to it fails the test
 
     def sun_altitude(self, date=None):
         self.sunpos_calls += 1
@@ -91,8 +85,7 @@ class FakeSite:
 class FakeSky:
     """The real sky: the model's shape, scaled by ``factor``.
 
-    ``factor`` is what a coefficients file fitted on another night gets
-    wrong, and what the controller's correction has to find.
+    ``factor`` is the error the controller's correction has to find.
     """
 
     def __init__(self, site, coefficients, filter_id="CLEAR", factor=1.0):
@@ -170,8 +163,7 @@ class FakeCamera:
         self.exposures = []
 
     def expose(self, request):
-        # the bus encodes every request; a numpy scalar in one of them takes
-        # out the exposure and every metadata call that follows it
+        # the bus rejects a numpy scalar anywhere in a request
         msgspec.json.encode(dict(request))
 
         exptime = float(request["exptime"])

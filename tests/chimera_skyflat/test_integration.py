@@ -1,12 +1,9 @@
 # SPDX-FileCopyrightText: 2015-present Antonio Kanaan <kanaan@astro.ufsc.br>
 # SPDX-License-Identifier: GPL-2.0-or-later
 
-"""The controller driven the way chimera drives it: inside a Manager, over
-the bus, against the real Site and the core's fake instruments.
-
-This is what catches the API drift a mocked test cannot see - Site.sunpos()
-returning a Position of Coords, ImageUtil.download() replacing
-Image.download(), and event payloads that msgspec refuses to encode.
+"""The controller inside a Manager, over the bus, against the real Site and
+the core's fake instruments: catches the API drift and the payloads msgspec
+cannot encode, which mocked tests miss.
 """
 
 import json
@@ -25,8 +22,7 @@ from chimera.instruments.faketelescope import FakeTelescope
 
 from chimera_skyflat.controllers.autoskyflat import AutoSkyFlat
 
-# a sky bright enough at any sun altitude to keep the test's exposures
-# short: the model's constant floor dominates scale * exp(slope * alt)
+# bright at any sun altitude, so exposures stay short: the bias term dominates
 FLOOD_LIT_SKY = {"R": [1.0, 1.0, 100000.0], "B": [0.5, 1.0, 100000.0]}
 
 
@@ -39,9 +35,7 @@ def manager():
     bus_thread.start()
     assert bus._bus_started.wait(5)
 
-    # site= is how production builds it (chimera.cli.chimera): the manager
-    # injects it into every object as get_site() - the fake telescope needs
-    # it for its alt/az bookkeeping (astroufsc/chimera#271)
+    # as chimera.cli builds it; the fake telescope needs get_site() for alt/az
     site = Site()
     site["name"] = "test"
     manager = Manager(bus, site=site)
@@ -75,8 +69,7 @@ def skyflat(manager, tmp_path):
             "filterwheel": "/FakeFilterWheel/fake",
             "dome": None,
             "coefficients_file": str(coefficients),
-            # any sun altitude is inside the window: the test must not
-            # depend on the wall clock being at twilight
+            # every sun altitude is in the window: no wall-clock dependence
             "sun_alt_hi": 90,
             "sun_alt_low": -90,
             "ideal_counts": 1000,
@@ -100,8 +93,7 @@ def test_a_flat_set_runs_over_the_bus(skyflat):
         taken = skyflat.get_flats("R", n_flats=2, request={"binning": "1x1"})
 
         assert taken == 2
-        # the event has to survive msgspec encoding to reach a subscriber:
-        # a numpy float in the payload used to drop it silently
+        # msgspec silently drops an event with a numpy float in its payload
         deadline = time.time() + 10
         while len(frames) < 2 and time.time() < deadline:
             time.sleep(0.05)

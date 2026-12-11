@@ -36,15 +36,11 @@ class IAutoSkyFlat(Interface):
         "site": "/Site/0",
         # Enable telescope tracking when exposing?
         "tracking": True,
-        # Skip the slew when the telescope is already this close to the flat
-        # position (degrees). 0 to slew before every frame.
+        # skip the slew within this many degrees of the flat position; 0 always slews
         "flat_position_max": 1,
-        # Altitude only: the azimuth is fixed at the anti-solar point, where
-        # the twilight gradient is smallest. arXiv:1407.8283 puts the null
-        # point at 75.
+        # flat altitude (deg); azimuth is anti-solar, null at 75 (arXiv:1407.8283)
         "flat_alt": 75,
-        # Pier side to take Skyflats on: "EAST", "WEST" or None to leave it
-        # to the telescope.
+        # "EAST", "WEST", or None to leave the pier side to the telescope
         "pier_side": None,
         # Highest Sun altitude to make Skyflats. (degrees)
         "sun_alt_hi": -5,
@@ -54,27 +50,19 @@ class IAutoSkyFlat(Interface):
         "exptime_increment": 0.2,
         # Maximum exposure time. (seconds)
         "exptime_max": 300,
-        # Shortest usable exposure, e.g. the camera's own minimum. Below it
-        # the sky counts as too bright: wait at dusk, step to a less
-        # sensitive filter at dawn. (seconds)
+        # shortest usable exposure (s); below it: wait at dusk, step filter at dawn
         "exptime_min": 0.2,
         # Maximum number of iterations on the dawn wait loop
         "max_wait_iter": 100,
         # Ideal flat CCD counts.
         "ideal_counts": 25000,
-        # Discard (do not publish, do not count) frames above this level,
-        # e.g. the detector's saturation. 0 disables the check.
+        # discard frames above this level (e.g. saturation); 0 disables
         "max_counts": 0,
-        # How hard each measurement corrects the sky model: 1.0 applies the
-        # whole measured ratio, 0.5 its square root. Below 1 the correction
-        # converges instead of ringing around ideal_counts.
+        # exponent on each measured ratio: 1.0 takes it whole, 0.5 its square root
         "correction_damping": 0.5,
-        # Largest exposure time ratio between consecutive frames. 0 or 1
-        # disables the clamp.
+        # max exposure ratio between consecutive frames; 0 or 1 disables
         "max_exptime_step": 2.0,
-        # When a filter cannot reach ideal_counts, move to the next more
-        # sensitive filter at dusk / less sensitive at dawn instead of
-        # ending the sequence.
+        # switch filters when one cannot reach ideal_counts, instead of stopping
         "filter_fallback": True,
         "coefficients_file": f"{SYSTEM_CONFIG_DIRECTORY}/skyflat_coefficients.json",
         "compress_format": "NO",

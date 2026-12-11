@@ -93,9 +93,7 @@ def build(
 
 
 def test_sky_level_returns_plain_float(tmp_path):
-    """numpy.float64 is not msgspec-serializable: leaking it into the
-    expose_complete event payload silently dropped the publication, so
-    subscribers (the robobs frame counter) never heard about the frame."""
+    """A numpy.float64 in the expose_complete payload is silently dropped."""
     path = tmp_path / "flat.fits"
     fits.PrimaryHDU(np.full((8, 8), 1000.0, dtype=np.float32)).writeto(path)
 
@@ -108,8 +106,7 @@ def test_sky_level_returns_plain_float(tmp_path):
 def test_dusk_and_dawn_come_from_the_sun_not_the_wall_clock(
     tmp_path, coefficients_file
 ):
-    """The fast-forward simulation clock moves the modelled sky without
-    moving local time, so localtime().hour cannot tell dusk from dawn."""
+    """Simulated time moves the sky, not localtime(), so dusk comes from the sun."""
     dusk, _ = build(tmp_path, coefficients_file, rate=-0.004)
     dawn, _ = build(tmp_path, coefficients_file, rate=+0.004)
 
@@ -118,10 +115,7 @@ def test_dusk_and_dawn_come_from_the_sun_not_the_wall_clock(
 
 
 def test_the_sun_readings_never_call_sunpos(tmp_path, coefficients_file):
-    """sunpos() returns a Position, which the bus cannot encode - calling
-    it through a proxy logs a serialization error on every cycle (opd-40
-    2026-07-28). The fake site has no sunpos() at all, so any such call
-    dies here as an AttributeError; this exercises the full reading set."""
+    """sunpos() returns a Position the bus cannot encode; the fake site has none."""
     flat, fakes = build(tmp_path, coefficients_file)
 
     assert not hasattr(fakes["site"], "sunpos")
@@ -151,9 +145,7 @@ def test_computed_exposure_reaches_the_ideal_counts(tmp_path, coefficients_file)
 
 
 def test_the_computed_exposure_time_is_a_plain_float(tmp_path, coefficients_file):
-    """np.exp() makes the modelled rate a numpy scalar and the exposure
-    time inherits it. msgspec cannot encode one, so it took out the expose
-    request and every metadata call behind it (2026-07-27 twilight)."""
+    """np.exp() yields a numpy scalar, which msgspec cannot encode."""
     flat, _ = build(tmp_path, coefficients_file, alt0=-6.0)
     flat._load_coefficients("CLEAR")
 
@@ -183,8 +175,7 @@ def test_dusk_gives_up_when_the_sky_is_past_exptime_max(tmp_path, coefficients_f
 
 
 def test_dawn_waits_instead_of_giving_up(tmp_path, coefficients_file):
-    """At dawn the sky is brightening: waiting gets the exposure under the
-    limit, so the calculator must not end the filter."""
+    """At dawn the sky brightens, so waiting fixes a too-long exposure."""
     flat, fakes = build(
         tmp_path, coefficients_file, alt0=-16.0, rate=+0.02, exptime_max=30
     )
@@ -196,16 +187,14 @@ def test_dawn_waits_instead_of_giving_up(tmp_path, coefficients_file):
 
 
 #
-# issue 12: the correction loop used to ring
+# model correction
 #
 
 
 @pytest.mark.parametrize("factor", [0.25, 0.5, 2.0, 4.0])
 def test_the_correction_converges_without_ringing(tmp_path, coefficients_file, factor):
-    """2026-07-22 CLEAR set: 15.7k -> 26.3k -> 40.8k -> 15.5k -> 37.6k ->
-    52.1k counts around a 25k target, frame 6 at ~80% of full well. The
-    additive unit-gain correction overshot every frame against a sky
-    dimming by a factor of a few per frame."""
+    """The correction converges instead of ringing around ideal_counts while
+    the sky dims by a factor of a few per frame."""
     flat, fakes = build(tmp_path, coefficients_file, factor=factor)
 
     taken = flat.get_flats("CLEAR", n_flats=8)
@@ -213,10 +202,8 @@ def test_the_correction_converges_without_ringing(tmp_path, coefficients_file, f
     levels = [level for *_, level in fakes["events"]]
     errors = [level - IDEAL for level in levels]
     assert taken == 8
-    # the first frame is blind, the coefficients file is all we know then.
-    # From there on: no ringing - the error crosses the target at most once
-    # and never grows (the 2026-07-22 set crossed it four times and grew
-    # every time)
+    # after the blind first frame the error crosses the target at most once
+    # and never grows
     crossings = sum(1 for a, b in zip(errors, errors[1:]) if a * b < 0)
     assert crossings <= 1, f"ringing: {levels}"
     assert all(abs(b) <= abs(a) + 0.05 * IDEAL for a, b in zip(errors, errors[1:])), (
@@ -230,10 +217,8 @@ def test_the_correction_converges_without_ringing(tmp_path, coefficients_file, f
 def test_the_correction_can_move_a_model_dominated_by_its_bias(
     tmp_path, coefficients_file
 ):
-    """2026-07-27 HBETA: the coefficients carry bias = 100 counts/s (the
-    fitter never fits it), which by the fourth frame was 98% of the
-    predicted rate. Scaling only the sky term left the gain moving the
-    exposure by 2% while the sky fell by 3x a frame."""
+    """A large bias term must not freeze the correction: the gain scales the
+    whole rate, bias included."""
     flat, _ = build(tmp_path, coefficients_file)
     flat.scale, flat.slope, flat.bias = 2442.0, 52.53, 100.0
 
@@ -246,13 +231,11 @@ def test_the_correction_can_move_a_model_dominated_by_its_bias(
 def test_the_correction_is_damped_not_proportional(tmp_path, coefficients_file):
     flat, _ = build(tmp_path, coefficients_file, correction_damping=0.5)
 
-    # measured four times the expectation: a unit-gain correction would
-    # take the whole factor, the damped one takes its square root
+    # 4x the expectation: unit gain takes all of it, damping its square root
     assert flat._correct_model(1.0, 4 * IDEAL, IDEAL)[0] == pytest.approx(2.0)
     assert flat._correct_model(1.0, IDEAL / 4, IDEAL)[0] == pytest.approx(0.5)
 
-    # ... but until a frame lands on target, damping only slows the model
-    # down: an uncalibrated model takes the whole ratio
+    # until a frame lands on target the model takes the whole ratio
     assert flat._correct_model(1.0, 4 * IDEAL, IDEAL, calibrated=False)[0] == (
         pytest.approx(4.0)
     )
@@ -263,7 +246,7 @@ def test_a_single_wild_frame_cannot_run_away_with_the_model(
 ):
     flat, _ = build(tmp_path, coefficients_file)
 
-    # a cloud, a passing satellite, a bad readout: clipped before damping
+    # a cloud or a bad readout: clipped before damping
     assert flat._correct_model(1.0, 1e6 * IDEAL, IDEAL)[0] == pytest.approx(2.0)
     assert flat._correct_model(1.0, 0.0, IDEAL)[0] == 1.0
 
@@ -274,8 +257,7 @@ def test_the_exposure_time_cannot_jump_between_frames(tmp_path, coefficients_fil
     exptime, expected = flat._clamp_exptime(90.0, IDEAL, last_exptime=10.0)
 
     assert exptime == pytest.approx(15.0)
-    # the expectation follows the clamp, otherwise the next correction
-    # would be fed counts the frame never had a chance to collect
+    # the expectation follows the clamp, so the correction sees reachable counts
     assert expected == pytest.approx(IDEAL * 15.0 / 90.0)
 
 
@@ -287,12 +269,12 @@ def test_a_saturated_frame_is_not_published_nor_counted(tmp_path, coefficients_f
     levels = [level for *_, level in fakes["events"]]
     assert taken == 3 == len(levels)
     assert all(level <= 1.2 * IDEAL for level in levels)
-    # the discarded frames were still exposed, they just did not count
+    # discarded frames are exposed, just not counted
     assert len(fakes["camera"].exposures) > taken
 
 
 #
-# issue 13: filter fallback, both directions
+# filter fallback
 #
 
 
@@ -313,13 +295,8 @@ def test_dawn_walks_down_to_a_less_sensitive_filter(tmp_path, coefficients_file)
 
 
 def test_a_too_long_exposure_at_dawn_walks_up_not_down(tmp_path, coefficients_file):
-    """The direction follows the REASON, not the twilight.
-
-    "this filter needs more than exptime_max" is cured by a more sensitive
-    filter at dawn exactly as at dusk. Keying the walk on dusk instead
-    answered "R needs more than 60 s" with V - which needs longer still -
-    and R got no flats at all (opd-40 2026-07-29 morning set).
-    """
+    """The walk direction follows the reason, not the twilight: needing more
+    than exptime_max calls for a more sensitive filter at dawn too."""
     flat, fakes = build(tmp_path, coefficients_file, alt0=-6.0, rate=+0.004)
 
     # first call: "this filter cannot reach ideal_counts inside exptime_max"
@@ -337,10 +314,8 @@ def test_a_too_long_exposure_at_dawn_walks_up_not_down(tmp_path, coefficients_fi
     walked = [f for f in fakes["wheel"].moves if f != "V"]
     assert walked, f"no fallback happened: {fakes['wheel'].moves}"
 
-    # Ranked by the RATE at this altitude, not by the scale term - scale is
-    # the rate at altitude 0 and the filters cross as twilight fades. At -6
-    # deg B is fainter than V despite a 4x larger scale, so the old dawn
-    # walk answering with B was a longer exposure, not a shorter one.
+    # ranked by the rate at this altitude: at -6 deg B is fainter than V
+    # despite a 4x larger scale
     def rate(name, alt=-6.0):
         scale, slope, bias = COEFFICIENTS[name]
         return scale * np.exp(slope * np.radians(alt)) + bias
@@ -353,10 +328,8 @@ def test_a_too_long_exposure_at_dawn_walks_up_not_down(tmp_path, coefficients_fi
 def test_the_dawn_wait_is_bounded_by_the_window_not_by_an_iteration_count(
     tmp_path, coefficients_file
 ):
-    """At dawn the sky is brightening, so waiting always ends - either the
-    exposure fits or the sun leaves the top of the window. A fixed
-    max_wait_iter gave up 4 min short of the first usable frame on opd-40
-    2026-07-29 and handed control to the (then wrong-way) filter walk."""
+    """At dawn the wait ends when the exposure fits or the window closes,
+    not after a fixed max_wait_iter."""
     flat, fakes = build(
         tmp_path,
         coefficients_file,
@@ -377,7 +350,7 @@ def test_the_dawn_wait_is_bounded_by_the_window_not_by_an_iteration_count(
 
 
 def test_the_dawn_wait_gives_up_once_the_window_closes(tmp_path, coefficients_file):
-    """The other side of it: past sun_alt_hi there is no flat left to take."""
+    """Past sun_alt_hi there is no flat left to take."""
     flat, _ = build(
         tmp_path,
         coefficients_file,
@@ -394,10 +367,8 @@ def test_the_dawn_wait_gives_up_once_the_window_closes(tmp_path, coefficients_fi
 def test_the_filter_walk_ranks_by_tonight_not_by_the_scale_term(
     tmp_path, coefficients_file
 ):
-    """scale is the rate at sun altitude 0 and the filters cross as
-    twilight fades: B outruns R at sunset and is six times fainter than it
-    at -5. Ranking by scale sends the dusk walk from R to B, i.e. to a
-    LONGER exposure."""
+    """Filters cross as twilight fades, so rank by the rate at this altitude:
+    ranking by scale sends the dusk walk from R to B, a longer exposure."""
     flat, _ = build(tmp_path, coefficients_file)
 
     assert flat._next_filter("R", {"R"}, True, 0.0) == "B"
@@ -408,9 +379,7 @@ def test_the_filter_walk_ranks_by_tonight_not_by_the_scale_term(
 def test_a_saturating_filter_at_dawn_steps_down_instead_of_stopping(
     tmp_path, coefficients_file
 ):
-    """The dawn twin of the dusk fallback: too *short* an exposure used to
-    log 'Exposure time too low' and end the sequence with filters to
-    spare."""
+    """At dawn a too-short exposure steps to a less sensitive filter."""
     flat, fakes = build(
         tmp_path,
         coefficients_file,
@@ -444,9 +413,7 @@ def test_an_unknown_filter_is_reported_clearly(tmp_path, coefficients_file):
 
 
 def test_the_flats_are_shot_at_the_anti_solar_point(tmp_path, coefficients_file):
-    """arXiv:1407.8283: the twilight gradient is smallest opposite the sun.
-    A fixed azimuth is only right when the sun sets behind it - at OPD on
-    2026-07-27 the configured az 78 sat 38 degrees off the null point."""
+    """The twilight gradient is smallest opposite the sun (arXiv:1407.8283)."""
     flat, fakes = build(tmp_path, coefficients_file, flat_alt=75)
     fakes["site"].azimuth = 296.0  # sun setting WNW
 
@@ -458,8 +425,7 @@ def test_the_flats_are_shot_at_the_anti_solar_point(tmp_path, coefficients_file)
 def test_the_scope_follows_the_anti_solar_point_as_the_sun_moves(
     tmp_path, coefficients_file
 ):
-    """The target moves while the set runs, so the re-slew check has to
-    measure against the null point of this moment."""
+    """The re-slew check measures against the anti-solar point of this moment."""
     flat, fakes = build(tmp_path, coefficients_file, flat_alt=75, flat_position_max=1)
     fakes["site"].azimuth = 296.0
     telescope = fakes["telescope"]
@@ -494,7 +460,7 @@ def test_flats_stop_when_the_sun_leaves_the_window(tmp_path, coefficients_file):
 
 
 def test_waiting_for_the_window_ends_on_abort(tmp_path, coefficients_file):
-    """The wait used to be a plain sleep loop; --stop could not reach it."""
+    """--stop reaches a run waiting for the window."""
     flat, _ = build(
         tmp_path, coefficients_file, alt0=+10.0, rate=-0.0001, real_waits=True
     )
@@ -514,8 +480,7 @@ def test_waiting_for_the_window_ends_on_abort(tmp_path, coefficients_file):
 
     worker = threading.Thread(target=run, daemon=True)
     worker.start()
-    # abort only once the run is parked in the wait, otherwise get_flats
-    # clears the abort flag right after it is set
+    # abort once the run is waiting: get_flats clears the flag on entry
     assert waiting.wait(5)
     flat.abort()
 
@@ -523,8 +488,7 @@ def test_waiting_for_the_window_ends_on_abort(tmp_path, coefficients_file):
 
 
 def test_a_second_run_is_refused_while_one_is_in_progress(tmp_path, coefficients_file):
-    """The scheduler has been seen forking four concurrent flat programs
-    onto one camera."""
+    """One set per camera: the scheduler can fork duplicate flat programs."""
     flat, _ = build(tmp_path, coefficients_file)
     started, release = threading.Event(), threading.Event()
 
@@ -560,8 +524,7 @@ def test_the_scope_is_left_untracked_at_the_end(tmp_path, coefficients_file):
 def test_the_wheel_is_not_moved_when_it_is_already_in_place(
     tmp_path, coefficients_file
 ):
-    """set_filter also applies the filter focus offset, so a redundant call
-    costs a focuser move too."""
+    """A redundant set_filter would also cost a focus-offset move."""
     flat, fakes = build(tmp_path, coefficients_file)
 
     flat.get_flats("CLEAR", n_flats=2)
@@ -570,8 +533,7 @@ def test_the_wheel_is_not_moved_when_it_is_already_in_place(
 
 
 def test_a_failed_slew_is_fatal(tmp_path, coefficients_file):
-    """Frames taken from wherever the telescope happened to be are not
-    flats: the old code logged the failure and exposed anyway."""
+    """Flats from wherever the telescope happened to be are not flats."""
     flat, fakes = build(tmp_path, coefficients_file, flat_position_max=0)
 
     def broken_slew(alt, az):
@@ -598,9 +560,8 @@ def test_the_scope_is_not_re_slewed_within_flat_position_max(
 def test_the_flat_position_check_is_a_great_circle_distance(
     tmp_path, coefficients_file
 ):
-    """Position.angsep() reads its pair as (ra, dec), so on an alt/az
-    Position it calls two points 2 degrees apart at the zenith 180 degrees
-    apart - and every frame would re-slew."""
+    """Position.angsep() reads alt/az as (ra, dec): two points 2 deg apart at
+    the zenith come out 180 deg apart, and every frame would re-slew."""
     flat, fakes = build(tmp_path, coefficients_file, flat_alt=89, flat_position_max=3)
     telescope = fakes["telescope"]
 
